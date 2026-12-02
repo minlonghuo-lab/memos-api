@@ -152,7 +152,7 @@ app.get('/', async (c) => {
     // 使用子查询获取第一个关联的 memo_id（只返回状态为 NORMAL 的 memo）
     // 如果 memo 被删除，memoId 返回 NULL，资源会被归类为"未使用的资源"
     const stmt = db.prepare(`
-      SELECT r.id, r.filename, r.filepath, r.type, r.size, r.created_ts,
+      SELECT r.id, r.creator_id, r.filename, r.filepath, r.type, r.size, r.created_ts,
              u.username as creator_username, u.nickname as creator_name,
              (
                SELECT mr.memo_id
@@ -306,8 +306,21 @@ app.delete('/:id', async (c) => {
       return errorResponse('Permission denied', 403);
     }
 
-    await db.prepare('DELETE FROM memo_resources WHERE resource_id = ?').bind(id).run();
-    await db.prepare('DELETE FROM resources WHERE id = ?').bind(id).run();
+    if (c.env[INTERNAL_OWNER_REQUEST]) {
+      // The iOS endpoint is for cleaning up unused uploads. Refuse new links
+      // created since the client read its memo, including links from other accounts.
+      const { meta } = await db.prepare(`
+        DELETE FROM resources WHERE id = ? AND NOT EXISTS (
+          SELECT 1 FROM memo_resources WHERE resource_id = resources.id
+        )
+      `).bind(id).run();
+      if (meta.changes === 0) return errorResponse('Resource is still attached or no longer exists', 409);
+    } else {
+      await db.batch([
+        db.prepare('DELETE FROM memo_resources WHERE resource_id = ?').bind(id),
+        db.prepare('DELETE FROM resources WHERE id = ?').bind(id),
+      ]);
+    }
     if (resource.filepath && !resource.filepath.startsWith('http')) {
       await c.env.BUCKET.delete(resource.filepath);
     }

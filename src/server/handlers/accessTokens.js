@@ -72,6 +72,9 @@ app.post('/:username/access-tokens', async (c) => {
 
     if (body.expiresAt) {
       expiresTs = Math.floor(new Date(body.expiresAt).getTime() / 1000);
+      if (!Number.isSafeInteger(expiresTs) || expiresTs <= now) {
+        return errorResponse('expiresAt must be a future date', 400);
+      }
       expiresIn = expiresTs - now;
     }
 
@@ -87,6 +90,7 @@ app.post('/:username/access-tokens', async (c) => {
       nickname: currentUser.nickname,
       email: currentUser.email || '',
       role: roleValue,
+      jti: crypto.randomUUID(),
       tokenType: 'access_token',  // 标记为 Access Token
       description: body.description
     }, jwtSecret, expiresIn);

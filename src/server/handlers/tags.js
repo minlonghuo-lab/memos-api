@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { requireAuth, authenticateIfPresent, jsonResponse, errorResponse } from '../utils/auth';
 import { getTagSchema, upsertTagRecord } from '../utils/tags.js';
+import { INTERNAL_OWNER_REQUEST } from '../utils/internalOwner.js';
 
 const app = new Hono();
 
@@ -214,11 +215,17 @@ app.post('/delete', async (c) => {
     }
 
     // 删除标签（会级联删除memo_tags中的关联，因为有ON DELETE CASCADE）
-    const deleteStmt = db.prepare('DELETE FROM tags WHERE id = ?');
-    const result = await deleteStmt.bind(tag.id).run();
+    const result = c.env[INTERNAL_OWNER_REQUEST]
+      ? await db.prepare(`
+          DELETE FROM tags WHERE id = ? AND NOT EXISTS (
+            SELECT 1 FROM memo_tags mt JOIN memos m ON m.id = mt.memo_id
+            WHERE mt.tag_id = tags.id AND m.creator_id <> ?
+          )
+        `).bind(tag.id, currentUser.id).run()
+      : await db.prepare('DELETE FROM tags WHERE id = ?').bind(tag.id).run();
 
-    if (result.changes === 0) {
-      return errorResponse('Failed to delete tag', 500);
+    if (result.meta.changes === 0) {
+      return errorResponse('Tag is in use by another account or no longer exists', 409);
     }
 
     return jsonResponse({

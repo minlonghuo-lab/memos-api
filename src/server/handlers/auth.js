@@ -275,7 +275,7 @@ app.get('/status', async (c) => {
         username: dbUser.username,
         nickname: dbUser.nickname,
         email: dbUser.email || '',
-        avatarUrl: dbUser.avatar_url || '',
+        avatarUrl: dbUser.avatarUrl || dbUser.avatar_url || '',
         role: roleValue,
         rowStatus: dbUser.row_status ?? dbUser.rowStatus ?? 0
       }

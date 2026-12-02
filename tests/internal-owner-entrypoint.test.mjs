@@ -129,12 +129,18 @@ before(async () => {
     `).bind('a'.repeat(64)),
     db.prepare(`
       INSERT INTO memos (id, creator_id, content, visibility, row_status, created_ts, updated_ts, display_ts)
-      VALUES (200, 2, 'Other private secret memo', 'PRIVATE', 'NORMAL', 1700000000, 1700000000, 1700000000)
+      VALUES
+        (200, 2, 'Other private secret memo', 'PRIVATE', 'NORMAL', 1700000000, 1700000000, 1700000000),
+        (201, 2, 'Other public memo', 'PUBLIC', 'NORMAL', 1700000000, 1700000000, 1700000000)
     `),
     db.prepare(`
       INSERT INTO resources (id, creator_id, filename, filepath, type, size, created_ts)
       VALUES (200, 2, 'other.txt', '2_other.txt', 'text/plain', 5, 1700000000)
     `),
+    db.prepare('INSERT INTO memo_resources (memo_id, resource_id) VALUES (201, 200)'),
+    db.prepare("INSERT INTO tags (id, name) VALUES (200, 'legacy shared tag')"),
+    db.prepare('INSERT INTO memo_tags (memo_id, tag_id) VALUES (201, 200)'),
+    db.prepare("UPDATE users SET avatar_url = 'https://example.com/avatar.png' WHERE id = 1"),
   ]);
 });
 
@@ -188,6 +194,8 @@ test('MemosOwnerEntrypoint enforces allowlist, rejects direct fetch and header s
   // creatorId mismatch must be rejected.
   const mismatch = await callViaGateway('/api/v1/memo?creatorId=2&rowStatus=NORMAL');
   assert.equal(mismatch.status, 403);
+  const conflictingFilters = await callViaGateway('/api/v1/memo?creatorId=1&creatorId=2');
+  assert.equal(conflictingFilters.status, 403);
 
   // Public HTTP Worker must never accept spoofed internal headers without real credentials.
   const memosPublicWorker = await mf.getWorker('memos-api');
@@ -228,6 +236,28 @@ test('iOS memo lifecycle, tags, organizer pin, ownership isolation, and single p
   const otherMemo = await callViaGateway('/api/v1/memo/200');
   assert.equal(otherMemo.status, 403);
 
+  // The mobile principal stays scoped to one account even when its web role is host.
+  const ownList = await callViaGateway('/api/v1/memo?limit=30');
+  assert.equal(ownList.status, 200);
+  assert.deepEqual((await ownList.json()).map(m => m.id), [created.id]);
+  assert.equal((await callViaGateway('/api/v1/memo/201')).status, 403);
+  assert.equal((await callViaGateway('/api/v1/memo/201', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: 'Alternate text' }),
+  })).status, 403);
+  assert.equal((await callViaGateway('/api/v1/memo/201/organizer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pinned: true }),
+  })).status, 403);
+  assert.equal((await callViaGateway('/api/v1/memo/201', { method: 'DELETE' })).status, 403);
+  assert.equal((await callViaGateway('/api/v1/resource/200/file')).status, 404);
+  assert.equal((await callViaGateway('/api/v1/resource/200', { method: 'DELETE' })).status, 403);
+  const otherPublic = await memosPublicWorker.fetch('https://shuoshuo.ssaw.top/api/v1/memo/201');
+  assert.equal(otherPublic.status, 200);
+  assert.equal((await otherPublic.json()).content, 'Other public memo');
+
   // List normal memos (paged & full sync)
   const paged = await (await callViaGateway('/api/v1/memo?creatorId=1&rowStatus=NORMAL&limit=30&offset=0')).json();
   assert.equal(paged.length, 1);
@@ -249,6 +279,11 @@ test('iOS memo lifecycle, tags, organizer pin, ownership isolation, and single p
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: '随笔' }),
   })).status, 200);
+  assert.equal((await callViaGateway('/api/v1/tag/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'legacy shared tag' }),
+  })).status, 409);
 
   // Organizer pin & PATCH archive
   const pinnedRes = await callViaGateway(`/api/v1/memo/${created.id}/organizer`, {
@@ -259,6 +294,8 @@ test('iOS memo lifecycle, tags, organizer pin, ownership isolation, and single p
   assert.equal(pinnedRes.status, 200);
   assert.equal((await pinnedRes.json()).pinned, true);
 
+  const unarchivedDeleteRes = await callViaGateway(`/api/v1/memo/${created.id}`, { method: 'DELETE' });
+  assert.equal(unarchivedDeleteRes.status, 409);
   const archiveRes = await callViaGateway(`/api/v1/memo/${created.id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -344,6 +381,11 @@ test('32 MiB multipart upload, Range/If-Range/HEAD/416 streaming, externalLink r
   assert.equal(uploaded.filename, '测试视频-32MB.mp4');
   assert.equal(uploaded.type, 'video/mp4');
 
+  const listRes = await callViaGateway('/api/v1/resource');
+  assert.equal(listRes.status, 200);
+  const listed = (await listRes.json()).find(resource => resource.id === uploaded.id);
+  assert.equal(listed.creatorId, 1);
+
   // HEAD request
   const headRes = await callViaGateway(`/api/v1/resource/${uploaded.id}/file`, { method: 'HEAD' });
   assert.equal(headRes.status, 200);
@@ -367,6 +409,23 @@ test('32 MiB multipart upload, Range/If-Range/HEAD/416 streaming, externalLink r
     headers: { Range: `bytes=${size32MiB + 10}-${size32MiB + 20}` },
   });
   assert.equal(badRange.status, 416);
+
+  const memoRes = await callViaGateway('/api/v1/memo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ visibility: 'PRIVATE', resourceIdList: [uploaded.id] }),
+  });
+  assert.equal(memoRes.status, 200);
+  const memo = await memoRes.json();
+  const attachedDelete = await callViaGateway(`/api/v1/resource/${uploaded.id}`, { method: 'DELETE' });
+  assert.equal(attachedDelete.status, 409);
+  const detached = await callViaGateway(`/api/v1/memo/${memo.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ resourceIdList: [] }),
+  });
+  assert.equal(detached.status, 200);
+  assert.deepEqual((await detached.json()).resourceList, []);
 
   // Delete resource returns literal JSON boolean true as required by LBMemosClient.m
   const delRes = await callViaGateway(`/api/v1/resource/${uploaded.id}`, { method: 'DELETE' });
@@ -421,6 +480,18 @@ test('Revoking JWT api_tokens immediately returns 401 without rotating JWT_SECRE
   assert.equal(createTokRes.status, 201);
   const { accessToken } = await createTokRes.json();
   assert.ok(accessToken.startsWith('eyJ'));
+  const secondTokenRes = await memosPublicWorker.fetch('https://shuoshuo.ssaw.top/api/v1/user/Epochwl/access-tokens', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${sessionJwt}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ description: 'Legacy iOS Token' }),
+  });
+  assert.equal(secondTokenRes.status, 201);
+  const { accessToken: secondToken } = await secondTokenRes.json();
+  assert.notEqual(secondToken, accessToken);
+  assert.ok(JSON.parse(Buffer.from(secondToken.split('.')[1], 'base64url')).jti);
 
   // Active access token works on both /memo and /auth/status
   assert.equal((await memosPublicWorker.fetch('https://shuoshuo.ssaw.top/api/v1/memo?creatorId=1&rowStatus=NORMAL', {
@@ -430,6 +501,7 @@ test('Revoking JWT api_tokens immediately returns 401 without rotating JWT_SECRE
     headers: { Authorization: `Bearer ${accessToken}` },
   })).json();
   assert.equal(activeStatus.authenticated, true);
+  assert.equal(activeStatus.user.avatarUrl, 'https://example.com/avatar.png');
 
   // Revoke only that personal access token (sets api_tokens.is_active = 0)
   const revokeRes = await memosPublicWorker.fetch(
@@ -449,6 +521,9 @@ test('Revoking JWT api_tokens immediately returns 401 without rotating JWT_SECRE
     headers: { Authorization: `Bearer ${accessToken}` },
   })).json();
   assert.equal(revokedStatus.authenticated, false);
+  assert.equal((await memosPublicWorker.fetch('https://shuoshuo.ssaw.top/api/v1/user/me', {
+    headers: { Authorization: `Bearer ${secondToken}` },
+  })).status, 200);
 
   // Existing session JWT and MoeMemos hex token remain completely unaffected!
   assert.equal((await memosPublicWorker.fetch('https://shuoshuo.ssaw.top/api/v1/user/me', {
@@ -460,17 +535,48 @@ test('Revoking JWT api_tokens immediately returns 401 without rotating JWT_SECRE
 });
 
 test('Hardened SSO requires explicit stable-ID binding, rejects username spoofing, and scrubs sensitive logs', async () => {
+  const oauth2Config = {
+    clientId: 'gh-client-id',
+    clientSecret: 'super-secret-gh-client-secret',
+    authUrl: 'https://github.com/login/oauth/authorize',
+    tokenUrl: 'https://github.com/login/oauth/access_token',
+    userInfoUrl: 'https://api.github.com/user',
+    scopes: ['user'],
+  };
   await db.prepare(`
     INSERT INTO identity_providers (id, name, type, identifier_filter, config)
-    VALUES (?, 'GitHub SSO', 'github', '', ?)
+    VALUES (?, 'GitHub SSO', 'OAUTH2', '', ?)
   `).bind(
     10,
     JSON.stringify({
-      clientId: 'gh-client-id',
-      clientSecret: 'super-secret-gh-client-secret',
+      oauth2Config,
       userBindings: { '256956007': 1 },
     })
   ).run();
+
+  const memosPublicWorker = await mf.getWorker('memos-api');
+  const publicProviders = await (await memosPublicWorker.fetch('https://shuoshuo.ssaw.top/api/v1/idp/public')).json();
+  const publicConfig = publicProviders.find(provider => provider.id === 10).config;
+  assert.equal(publicConfig.userBindings, undefined);
+  assert.equal(publicConfig.oauth2Config.clientSecret, '');
+  assert.equal(publicConfig.oauth2Config.authUrl, oauth2Config.authUrl);
+
+  const sessionJwt = await generateJWT({ id: 1, username: 'Epochwl', role: 1 }, jwtSecret);
+  const headers = { Authorization: `Bearer ${sessionJwt}`, 'Content-Type': 'application/json' };
+  const idpUrl = 'https://shuoshuo.ssaw.top/api/v1/idp/10';
+  const readRes = await memosPublicWorker.fetch(idpUrl, { headers });
+  assert.equal(readRes.status, 200);
+  const { config: editableConfig } = await readRes.json();
+  assert.equal(editableConfig.oauth2Config.clientSecret, '');
+  const patchRes = await memosPublicWorker.fetch(idpUrl, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({
+      name: 'Renamed GitHub SSO',
+      config: { oauth2Config: editableConfig.oauth2Config },
+    }),
+  });
+  assert.equal(patchRes.status, 200);
 
   const capturedLogs = [];
   const origLog = console.log;
@@ -484,8 +590,9 @@ test('Hardened SSO requires explicit stable-ID binding, rejects username spoofin
     console.log = (...args) => capturedLogs.push(args.join(' '));
     console.warn = (...args) => capturedLogs.push(args.join(' '));
     console.error = (...args) => capturedLogs.push(args.join(' '));
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, options) => {
       if (String(url).includes('login/oauth/access_token')) {
+        assert.equal(options.body.get('client_secret'), oauth2Config.clientSecret);
         return Response.json({ access_token: 'gho_sensitive_oauth_token_value' });
       }
       if (String(url).includes('api.github.com/user')) {
