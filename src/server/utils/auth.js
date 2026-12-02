@@ -35,38 +35,26 @@ export async function verifyJwtTokenAndActiveState(db, token, env) {
   const payload = await verifyJWT(token, jwtSecret);
   if (!payload || !payload.id) return null;
 
-  const sessionDb = primaryDb(db);
-  const now = Math.floor(Date.now() / 1000);
+  // Read the user and revocation state together from the primary.
+  const dbUser = await primaryDb(db).prepare(`
+    SELECT u.id, u.username, u.nickname, u.email, u.avatar_url, u.is_admin, u.role, u.row_status,
+           at.user_id AS token_user_id, at.is_active, at.expires_ts
+    FROM users u
+    LEFT JOIN api_tokens at ON at.token = ?
+    WHERE u.id = ?
+  `).bind(token, payload.id).first();
 
-  // Enforce api_tokens.is_active revocation without rotating JWT_SECRET.
-  // Personal API tokens carry tokenType === 'access_token' and must have an active row;
-  // legacy JWT rows in api_tokens that have been deactivated are also rejected.
-  const tokenRow = await sessionDb.prepare(`
-    SELECT id, user_id, is_active, expires_ts
-    FROM api_tokens
-    WHERE token = ?
-  `).bind(token).first();
+  if (!dbUser) return null;
 
-  if (payload.tokenType === 'access_token') {
-    if (!tokenRow || Number(tokenRow.is_active) !== 1 || Number(tokenRow.user_id) !== Number(payload.id)) {
-      return null;
-    }
-    if (tokenRow.expires_ts && Number(tokenRow.expires_ts) < now) {
-      return null;
-    }
-  } else if (tokenRow) {
-    if (Number(tokenRow.is_active) !== 1 || (tokenRow.expires_ts && Number(tokenRow.expires_ts) < now)) {
+  if (dbUser.token_user_id === null) {
+    if (payload.tokenType === 'access_token') return null;
+  } else {
+    const now = Math.floor(Date.now() / 1000);
+    if (dbUser.token_user_id !== dbUser.id || Number(dbUser.is_active) !== 1 ||
+        (dbUser.expires_ts && Number(dbUser.expires_ts) < now)) {
       return null;
     }
   }
-
-  const dbUser = await sessionDb.prepare(`
-    SELECT id, username, nickname, email, avatar_url, is_admin, role, row_status
-    FROM users
-    WHERE id = ?
-  `).bind(payload.id).first();
-
-  if (!dbUser) return null;
 
   const role = dbUser.role || (dbUser.is_admin ? 'admin' : 'user');
   return {

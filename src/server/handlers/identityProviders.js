@@ -8,6 +8,27 @@ import {
 
 const app = new Hono();
 
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function readProviderConfig(rawConfig) {
+  try {
+    const config = JSON.parse(rawConfig);
+    return isObject(config) ? config : {};
+  } catch {
+    return {};
+  }
+}
+
+function redactProviderConfig(rawConfig, publicView = false) {
+  const config = readProviderConfig(rawConfig);
+  for (const part of [config, config.oauth2Config]) {
+    if (!isObject(part)) continue;
+    if (Object.hasOwn(part, 'clientSecret')) part.clientSecret = '';
+    if (publicView) delete part.userBindings;
+  }
+  return config;
+}
+
 // 公开获取身份提供商列表 - 不需要认证（用于登录页面显示SSO选项）
 app.get('/public', async (c) => {
   try {
@@ -22,29 +43,11 @@ app.get('/public', async (c) => {
     const { results } = await stmt.all();
 
     // 隐藏敏感信息（client_secret）但保留必要的 OAuth 配置
-    const safeResults = results.map(idp => {
-      try {
-        const config = JSON.parse(idp.config);
-        // 删除 clientSecret
-        if (config.oauth2Config && config.oauth2Config.clientSecret) {
-          config.oauth2Config.clientSecret = '';
-        }
-        if (config.clientSecret) {
-          config.clientSecret = '';
-        }
-        return {
-          ...idp,
-          identifierFilter: idp.identifier_filter,
-          config
-        };
-      } catch (e) {
-        return {
-          ...idp,
-          identifierFilter: idp.identifier_filter,
-          config: {}
-        };
-      }
-    });
+    const safeResults = results.map(idp => ({
+      ...idp,
+      identifierFilter: idp.identifier_filter,
+      config: redactProviderConfig(idp.config, true),
+    }));
 
     return jsonResponse(safeResults);
   } catch (error) {
@@ -70,26 +73,11 @@ app.get('/', async (c) => {
     const { results } = await stmt.all();
 
     // 隐藏敏感信息（client_secret）
-    const safeResults = results.map(idp => {
-      try {
-        const config = JSON.parse(idp.config);
-        // 删除敏感字段
-        if (config.clientSecret) {
-          config.clientSecret = '***';
-        }
-        return {
-          ...idp,
-          identifierFilter: idp.identifier_filter,
-          config
-        };
-      } catch (e) {
-        return {
-          ...idp,
-          identifierFilter: idp.identifier_filter,
-          config: {}
-        };
-      }
-    });
+    const safeResults = results.map(idp => ({
+      ...idp,
+      identifierFilter: idp.identifier_filter,
+      config: redactProviderConfig(idp.config),
+    }));
 
     return jsonResponse(safeResults);
   } catch (error) {
@@ -119,24 +107,11 @@ app.get('/:id', async (c) => {
       return errorResponse('Identity provider not found', 404);
     }
 
-    try {
-      const config = JSON.parse(idp.config);
-      // 删除敏感字段
-      if (config.clientSecret) {
-        config.clientSecret = '***';
-      }
-      return jsonResponse({
-        ...idp,
-        identifierFilter: idp.identifier_filter,
-        config
-      });
-    } catch (e) {
-      return jsonResponse({
-        ...idp,
-        identifierFilter: idp.identifier_filter,
-        config: {}
-      });
-    }
+    return jsonResponse({
+      ...idp,
+      identifierFilter: idp.identifier_filter,
+      config: redactProviderConfig(idp.config),
+    });
   } catch (error) {
     console.error('Error fetching identity provider:', error);
     return errorResponse('Failed to fetch identity provider', 500);
@@ -219,7 +194,7 @@ app.patch('/:id', async (c) => {
     const body = await c.req.json();
 
     // 检查是否存在
-    const checkStmt = db.prepare('SELECT id FROM identity_providers WHERE id = ?');
+    const checkStmt = db.prepare('SELECT id, config FROM identity_providers WHERE id = ?');
     const exists = await checkStmt.bind(id).first();
 
     if (!exists) {
@@ -250,14 +225,27 @@ app.patch('/:id', async (c) => {
     }
 
     if (body.config !== undefined) {
-      if (typeof body.config !== 'object') {
+      if (!isObject(body.config) ||
+          (Object.hasOwn(body.config, 'oauth2Config') && !isObject(body.config.oauth2Config))) {
         return errorResponse('Config must be an object');
       }
 
-      // 提取实际的配置对象（兼容前端的嵌套格式）
-      let actualConfig = body.config;
+      const previous = readProviderConfig(exists.config);
+      const previousOAuth = isObject(previous.oauth2Config) ? previous.oauth2Config : previous;
+      const actualConfig = body.config.oauth2Config || body.config;
+      if (!actualConfig.clientSecret || actualConfig.clientSecret === '***') {
+        actualConfig.clientSecret = previousOAuth.clientSecret;
+      }
       if (body.config.oauth2Config) {
-        actualConfig = body.config.oauth2Config;
+        if (!Object.hasOwn(body.config, 'userBindings') && Object.hasOwn(previous, 'userBindings')) {
+          body.config.userBindings = previous.userBindings;
+        }
+        if (!Object.hasOwn(actualConfig, 'userBindings') && Object.hasOwn(previousOAuth, 'userBindings')) {
+          actualConfig.userBindings = previousOAuth.userBindings;
+        }
+      } else if (!Object.hasOwn(actualConfig, 'userBindings') &&
+                 (isObject(previous.userBindings) || isObject(previousOAuth.userBindings))) {
+        actualConfig.userBindings = { ...previous.userBindings, ...previousOAuth.userBindings };
       }
 
       // 验证必填字段（如果提供了clientSecret）
@@ -276,15 +264,16 @@ app.patch('/:id', async (c) => {
     updateFields.push('updated_ts = ?');
     updateValues.push(Math.floor(Date.now() / 1000));
 
-    updateValues.push(id);
+    updateValues.push(id, exists.config);
 
     const stmt = db.prepare(`
       UPDATE identity_providers
       SET ${updateFields.join(', ')}
-      WHERE id = ?
+      WHERE id = ? AND config = ?
     `);
 
-    await stmt.bind(...updateValues).run();
+    const { meta } = await stmt.bind(...updateValues).run();
+    if (meta.changes === 0) return errorResponse('Identity provider changed, reload and try again', 409);
 
     return jsonResponse({
       message: 'Identity provider updated successfully'

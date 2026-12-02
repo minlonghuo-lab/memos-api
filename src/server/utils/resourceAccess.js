@@ -1,4 +1,5 @@
 import { authenticateIfPresent, errorResponse } from './auth';
+import { INTERNAL_OWNER_REQUEST } from './internalOwner.js';
 
 // Resolve permissions before touching R2 or exposing a stored external URL.
 export async function readableResource(c, { filepath } = {}) {
@@ -11,13 +12,20 @@ export async function readableResource(c, { filepath } = {}) {
   `).bind(filepath === undefined ? c.req.param('id') : filepath).first();
   if (!resource) return { error: errorResponse('Resource not found', 404) };
 
+  const user = c.get('user');
+  if (c.env[INTERNAL_OWNER_REQUEST]) {
+    if (resource.creator_id !== user?.id) {
+      return { error: errorResponse('Resource not found', 404) };
+    }
+    return { resource, isPublic: false };
+  }
+
   const { results: memos } = await c.env.DB.prepare(`
     SELECT m.creator_id, m.row_status, m.visibility
     FROM memo_resources mr JOIN memos m ON m.id = mr.memo_id
     WHERE mr.resource_id = ?
   `).bind(resource.id).all();
   const setting = await c.env.DB.prepare("SELECT value FROM settings WHERE key = 'disable-public-memos'").first();
-  const user = c.get('user');
   const publicMemo = memos.some(m => m.row_status === 'NORMAL' && m.visibility === 'PUBLIC');
   const isPublic = publicMemo && setting?.value !== 'true';
   const allowed = isPublic || (user && (

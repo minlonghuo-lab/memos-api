@@ -61,7 +61,7 @@ export async function resolveInternalOwnerUser(db, memosUserId) {
   try {
     const sessionDb = primaryDb(db);
     dbUser = await sessionDb.prepare(`
-      SELECT id, username, nickname, email, avatar_url, is_admin, role, row_status
+      SELECT id, username, role, row_status
       FROM users
       WHERE id = ?
     `).bind(memosUserId).first();
@@ -75,22 +75,13 @@ export async function resolveInternalOwnerUser(db, memosUserId) {
   if (!dbUser) {
     return { error: errorResponse('Bound Memos user not found', 403) };
   }
-  const role = dbUser.role || (dbUser.is_admin ? 'admin' : 'user');
   // Preserve compatibility with legacy host accounts while refusing archived non-host accounts.
-  if (dbUser.row_status === 1 && role !== 'host') {
+  if ((Number(dbUser.row_status) === 1 || dbUser.row_status === 'ARCHIVED') && dbUser.role !== 'host') {
     return { error: errorResponse('Bound Memos user is archived', 403) };
   }
   return {
-    user: {
-      id: dbUser.id,
-      username: dbUser.username,
-      nickname: dbUser.nickname,
-      email: dbUser.email || '',
-      avatarUrl: dbUser.avatar_url || '',
-      isAdmin: Boolean(dbUser.is_admin) || ['host', 'admin'].includes(role),
-      is_admin: Boolean(dbUser.is_admin) || ['host', 'admin'].includes(role),
-      role,
-    },
+    // This caller represents the bound account without its web admin privileges.
+    user: { id: dbUser.id, username: dbUser.username },
   };
 }
 
@@ -110,20 +101,25 @@ export function buildSanitizedOwnerRequest(request, user) {
     return { error: errorResponse('Endpoint not permitted on internal owner entrypoint', 403) };
   }
 
-  const creatorId = incomingUrl.searchParams.get('creatorId');
-  if (creatorId !== null && creatorId !== String(user.id)) {
+  const query = incomingUrl.searchParams;
+  const userId = String(user.id);
+  if (query.getAll('creatorId').some(value => value !== userId)) {
     return { error: errorResponse('creatorId must match bound owner account', 403) };
   }
-  const creatorUsername = incomingUrl.searchParams.get('creatorUsername');
-  if (creatorUsername !== null && creatorUsername !== user.username) {
+  if (query.getAll('creatorUsername').some(value => value !== user.username)) {
     return { error: errorResponse('creatorUsername must match bound owner account', 403) };
   }
-  const tagUserId = incomingUrl.searchParams.get('userId');
-  if (tagUserId !== null && tagUserId !== String(user.id) && tagUserId !== user.username) {
+  if (query.getAll('userId').some(value => value !== userId && value !== user.username)) {
     return { error: errorResponse('userId must match bound owner account', 403) };
   }
 
-  incomingUrl.searchParams.delete('token');
+  if (method === 'GET' && incomingUrl.pathname === '/api/v1/memo') {
+    query.set('creatorId', userId);
+  }
+  if (method === 'GET' && incomingUrl.pathname === '/api/v1/tag') {
+    query.set('userId', userId);
+  }
+  query.delete('token');
 
   const headers = new Headers();
   const allowedHeaderNames = [

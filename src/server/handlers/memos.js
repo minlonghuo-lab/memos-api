@@ -4,6 +4,7 @@ import { simpleMD5 } from '../utils/gravatar';
 import { sendAllNotifications } from '../utils/notifications.js';
 import { attachTagToMemo, extractTagNamesFromMemoContent } from '../utils/tags.js';
 import { parsePagination } from '../utils/pagination.js';
+import { INTERNAL_OWNER_REQUEST } from '../utils/internalOwner.js';
 
 const app = new Hono();
 
@@ -673,30 +674,30 @@ async function getMemo(c, id = c.req.param('id'), alreadyAuthorized = false) {
     // 构建 memo 对象
     const firstRow = rawResults[0];
 
-    const authError = await authenticateIfPresent(c);
-    if (authError) return authError;
-    const currentUser = c.get('user') || null;
+    if (!alreadyAuthorized) {
+      const authError = await authenticateIfPresent(c);
+      if (authError) return authError;
+      const currentUser = c.get('user');
+      const ownsMemo = currentUser?.id === firstRow.creatorId;
 
-    // 检查是否禁用公共备忘录
-    const disablePublicMemosStmt = db.prepare("SELECT value FROM settings WHERE key = 'disable-public-memos'");
-    const disablePublicMemosSetting = await disablePublicMemosStmt.first();
-    const isPublicMemosDisabled = disablePublicMemosSetting?.value === 'true';
-
-    // 如果禁用了公共备忘录且用户未登录，拒绝访问
-    if (isPublicMemosDisabled && !currentUser) {
-      return errorResponse('Access denied. Please login to view memos.', 403);
-    }
-
-    if (!alreadyAuthorized && firstRow.rowStatus === 'ARCHIVED' && (!currentUser || currentUser.id !== firstRow.creatorId)) {
-      return errorResponse('Memo not found', 404);
-    }
-    if (!alreadyAuthorized && firstRow.visibility === 'PROTECTED' && !currentUser) {
-      return errorResponse('Authentication required', 401);
-    }
-
-    // 如果 memo 是私密的，只有创建者可以查看
-    if (!alreadyAuthorized && firstRow.visibility === 'PRIVATE' && (!currentUser || currentUser.id !== firstRow.creatorId)) {
-      return errorResponse('Access denied. This memo is private.', 403);
+      if (c.env[INTERNAL_OWNER_REQUEST] && !ownsMemo) {
+        return errorResponse('Permission denied: You can only read your own memos', 403);
+      }
+      if (!currentUser) {
+        const setting = await db.prepare("SELECT value FROM settings WHERE key = 'disable-public-memos'").first();
+        if (setting?.value === 'true') {
+          return errorResponse('Access denied. Please login to view memos.', 403);
+        }
+      }
+      if (firstRow.rowStatus === 'ARCHIVED' && !ownsMemo) {
+        return errorResponse('Memo not found', 404);
+      }
+      if (firstRow.visibility === 'PROTECTED' && !currentUser) {
+        return errorResponse('Authentication required', 401);
+      }
+      if (firstRow.visibility === 'PRIVATE' && !ownsMemo) {
+        return errorResponse('Access denied. This memo is private.', 403);
+      }
     }
 
     const memo = {
@@ -1167,27 +1168,31 @@ app.delete('/:id', async (c) => {
     if (memo.creator_id !== currentUser.id && !currentUser.isAdmin) {
       return errorResponse('Permission denied: You can only delete your own memos', 403);
     }
-    
+
+    if (c.env[INTERNAL_OWNER_REQUEST] && memo.row_status !== 'ARCHIVED') {
+      return errorResponse('Only archived memos can be permanently deleted', 409);
+    }
+
     // 执行删除：如果已归档则永久删除，否则软删除
     const now = Math.floor(Date.now() / 1000);
     let result;
 
     if (memo.row_status === 'ARCHIVED') {
       // 永久删除已归档的 memo
-      const deleteStmt = db.prepare(`DELETE FROM memos WHERE id = ?`);
+      const deleteStmt = db.prepare(`DELETE FROM memos WHERE id = ? AND row_status = 'ARCHIVED'`);
       result = await deleteStmt.bind(id).run();
     } else {
       // 软删除正常状态的 memo
       const archiveStmt = db.prepare(`
         UPDATE memos
         SET row_status = 'ARCHIVED', updated_ts = ?
-        WHERE id = ?
+        WHERE id = ? AND row_status = ?
       `);
-      result = await archiveStmt.bind(now, id).run();
+      result = await archiveStmt.bind(now, id, memo.row_status).run();
     }
 
-    if (result.changes === 0) {
-      return errorResponse('Failed to delete memo', 500);
+    if (result.meta.changes === 0) {
+      return errorResponse('Memo changed before deletion', 409);
     }
 
     return jsonResponse({
