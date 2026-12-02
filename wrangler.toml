@@ -3,9 +3,18 @@
 # ========================================
 
 name = "memos-api"
-main = "src/server/index.js"
-compatibility_date = "2024-01-15"
+main = "src/server/worker.js"
+compatibility_date = "2025-05-01"
 compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+
+[observability.traces]
+enabled = true
 
 # React 构建产物与 API 由同一个 Worker 提供。
 [assets]
@@ -19,6 +28,7 @@ run_worker_first = true
 # 示例: "Asia/Shanghai", "America/New_York", "Europe/London"
 # 留空则使用 UTC
 TIMEZONE = "Asia/Shanghai"
+MEMOS_INTERNAL_OWNER_ENABLED = "true"
 
 # JWT_SECRET 不要写在这里。
 # 本地开发请放到根目录 .dev.vars

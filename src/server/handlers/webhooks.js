@@ -42,20 +42,15 @@ app.post('/', async (c) => {
     const currentUser = c.get('user');
     const body = await c.req.json();
 
-    console.log('Creating webhook with body:', body);
-    console.log('Current user:', currentUser);
-
     // 验证必需字段
     if (!body.name || !body.url) {
-      console.error('Missing required fields:', { name: body.name, url: body.url });
       return errorResponse('Name and URL are required', 400);
     }
 
     // 验证 URL 格式
     try {
       new URL(body.url);
-    } catch (e) {
-      console.error('Invalid URL format:', body.url, e);
+    } catch {
       return errorResponse('Invalid URL format', 400);
     }
 
@@ -72,13 +67,9 @@ app.post('/', async (c) => {
       now
     ).run();
 
-    console.log('Insert result:', result);
-
     // 获取刚插入的记录
     const getStmt = db.prepare('SELECT id, name, url, created_ts FROM webhooks WHERE id = ?');
     const webhook = await getStmt.bind(result.meta.last_row_id).first();
-
-    console.log('Created webhook:', webhook);
 
     return jsonResponse(webhook);
   } catch (error) {

@@ -70,16 +70,11 @@ app.post('/', async (c) => {
     const currentUser = c.get('user');
     const body = await c.req.json();
 
-    console.log('Updating user settings with body:', body);
-    console.log('Current user:', currentUser);
-
     // 验证设置值
     const locale = body.locale !== undefined ? body.locale : 'en';
     const appearance = body.appearance !== undefined ? body.appearance : 'auto';
     const memoVisibility = body.memoVisibility !== undefined ? body.memoVisibility : 'PRIVATE';
     const telegramUserId = body.telegramUserId !== undefined ? body.telegramUserId : '';
-
-    console.log('Parsed values:', { locale, appearance, memoVisibility, telegramUserId });
 
     // 验证 appearance 值
     const validAppearances = ['auto', 'light', 'dark'];
