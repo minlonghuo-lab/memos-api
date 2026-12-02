@@ -16,6 +16,7 @@ import telegramApp from './handlers/telegram';
 import { affectsPublicFeed, notifyPublicFeed } from './utils/publicFeed.js';
 import { serveResourceFile } from './utils/resourceFiles.js';
 import { setResourceCacheHeaders } from './utils/resourceAccess.js';
+import { dispatchInternalOwnerRequest } from './utils/internalOwner.js';
 
 const app = new Hono();
 
@@ -291,5 +292,9 @@ app.onError((err, c) => {
     message: err.message
   }, 500);
 });
+
+export function handleInternalOwnerRequest(env, ctx, memosUserId, request) {
+  return dispatchInternalOwnerRequest(app, env, ctx, memosUserId, request);
+}
 
 export default app;

@@ -491,10 +491,6 @@ app.patch('/:id', async (c) => {
     const body = await c.req.json();
     const currentUser = c.get('user');
 
-    console.log('PATCH /user/:id - Request body:', JSON.stringify(body));
-    console.log('PATCH /user/:id - User ID:', id);
-    console.log('PATCH /user/:id - Current user:', currentUser.id);
-
     if (body.nickname === undefined && body.email === undefined && body.avatarUrl === undefined && body.role === undefined && body.rowStatus === undefined) {
       return errorResponse('At least nickname, email, avatarUrl, role or rowStatus must be provided');
     }
@@ -512,19 +508,16 @@ app.patch('/:id', async (c) => {
     const updateValues = [];
 
     if (body.nickname !== undefined) {
-      console.log('Adding nickname to update:', body.nickname);
       updateFields.push('nickname = ?');
       updateValues.push(body.nickname);
     }
 
     if (body.email !== undefined) {
-      console.log('Adding email to update:', body.email);
       updateFields.push('email = ?');
       updateValues.push(body.email || null);
     }
 
     if (body.avatarUrl !== undefined) {
-      console.log('Adding avatarUrl to update:', body.avatarUrl);
       updateFields.push('avatar_url = ?');
       updateValues.push(body.avatarUrl || null);
     }

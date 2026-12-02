@@ -6,9 +6,10 @@ import {
   verifyPassword,
   needsPasswordUpgrade,
   upgradePasswordHash,
-  createSession,
+  validateSession,
   deleteSession,
-  cleanupExpiredSessions
+  cleanupExpiredSessions,
+  verifyJwtTokenAndActiveState
 } from '../utils/auth';
 import { generateJWT, getJWTSecret } from '../utils/jwt';
 
@@ -225,32 +226,36 @@ app.get('/status', async (c) => {
                   c.req.header('X-Token') ||
                   c.req.query('token');
 
-    if (!token) {
+    if (!token || !db) {
       return jsonResponse({
         authenticated: false,
         user: null
       });
     }
 
-    // 验证 JWT Token
-    const { verifyJWT } = await import('../utils/jwt.js');
-    const jwtSecret = getJWTSecret(c.env);
-    const payload = await verifyJWT(token, jwtSecret);
-
-    if (!payload) {
-      return jsonResponse({
-        authenticated: false,
-        user: null
-      });
+    let dbUser = null;
+    if (token.startsWith('eyJ')) {
+      dbUser = await verifyJwtTokenAndActiveState(db, token, c.env);
+    } else if (/^[0-9a-f]{64}$/.test(token)) {
+      const sessionUser = await validateSession(db, token);
+      if (sessionUser) {
+        dbUser = await db.prepare(`
+          SELECT id, username, nickname, email, avatar_url, is_admin, role, row_status
+          FROM users WHERE id = ?
+        `).bind(sessionUser.id).first();
+      } else {
+        const now = Math.floor(Date.now() / 1000);
+        const tokenUser = await db.prepare(`
+          SELECT u.id, u.username, u.nickname, u.email, u.avatar_url, u.is_admin, u.role, u.row_status, at.expires_ts
+          FROM api_tokens at
+          JOIN users u ON at.user_id = u.id
+          WHERE at.token = ? AND at.is_active = 1
+        `).bind(token).first();
+        if (tokenUser && (!tokenUser.expires_ts || Number(tokenUser.expires_ts) >= now)) {
+          dbUser = tokenUser;
+        }
+      }
     }
-
-    // 从数据库获取最新的用户信息（包括头像、昵称等）
-    const userStmt = db.prepare(`
-      SELECT id, username, nickname, email, avatar_url, is_admin, role, row_status
-      FROM users
-      WHERE id = ?
-    `);
-    const dbUser = await userStmt.bind(payload.id).first();
 
     if (!dbUser) {
       return jsonResponse({
@@ -259,7 +264,6 @@ app.get('/status', async (c) => {
       });
     }
 
-    // 转换角色字符串为枚举数字 (1=HOST, 2=ADMIN, 3=USER)
     const roleMap = { 'host': 1, 'admin': 2, 'user': 3 };
     const roleValue = roleMap[dbUser.role] || 3;
 
@@ -273,17 +277,61 @@ app.get('/status', async (c) => {
         email: dbUser.email || '',
         avatarUrl: dbUser.avatar_url || '',
         role: roleValue,
-        rowStatus: dbUser.row_status || 0
+        rowStatus: dbUser.row_status ?? dbUser.rowStatus ?? 0
       }
     });
   } catch (error) {
-    console.error('Error checking auth status:', error);
+    console.error('Error checking auth status');
     return jsonResponse({
       authenticated: false,
       user: null
     });
   }
 });
+
+function extractStableProviderSubject(type, userInfo, config, userInfoUrl = '') {
+  if (!userInfo || typeof userInfo !== 'object') return null;
+  const customField = config?.fieldMapping?.subject || config?.subjectField;
+  let candidate;
+  if (customField) {
+    candidate = userInfo[customField];
+  } else if (type === 'github' || type === 'gitlab' || String(userInfoUrl).includes('api.github.com')) {
+    candidate = userInfo.id;
+  } else {
+    candidate = userInfo.sub ?? userInfo.id;
+  }
+  if (typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate > 0) {
+    return String(candidate);
+  }
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (trimmed.length > 0 && trimmed.length <= 256) return trimmed;
+  }
+  return null;
+}
+
+async function resolveBoundSsoUserId(db, idpId, providerSubject, config, oauth2Config) {
+  const directMaps = [oauth2Config?.userBindings, config?.userBindings];
+  for (const map of directMaps) {
+    if (map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, providerSubject)) {
+      const uid = Number(map[providerSubject]);
+      if (Number.isSafeInteger(uid) && uid > 0) return uid;
+    }
+  }
+  const setting = await db.prepare("SELECT value FROM settings WHERE key = 'sso_user_bindings'").first();
+  if (setting?.value) {
+    try {
+      const parsed = JSON.parse(setting.value);
+      const compositeKey = `${idpId}:${providerSubject}`;
+      const raw = parsed?.[compositeKey] ?? parsed?.[String(idpId)]?.[providerSubject];
+      const uid = Number(raw);
+      if (Number.isSafeInteger(uid) && uid > 0) return uid;
+    } catch {
+      // Ignore malformed setting and treat as unbound.
+    }
+  }
+  return null;
+}
 
 /**
  * POST /api/v1/auth/signin/sso - SSO登录
@@ -296,52 +344,36 @@ app.post('/signin/sso', async (c) => {
     const db = c.env.DB;
     const body = await c.req.json();
 
-    console.log('=== SSO Login Request ===');
-    console.log('Request body:', JSON.stringify(body));
-
     if (!body.identityProviderId || !body.code || !body.redirectUri) {
-      console.error('Missing required parameters');
       return errorResponse('identityProviderId, code and redirectUri are required', 400);
     }
 
-    // 获取identity provider配置
-    const idpStmt = db.prepare(`
+    const idp = await db.prepare(`
       SELECT id, name, type, identifier_filter, config
       FROM identity_providers
       WHERE id = ?
-    `);
-    const idp = await idpStmt.bind(body.identityProviderId).first();
+    `).bind(body.identityProviderId).first();
 
     if (!idp) {
-      console.error('Identity provider not found:', body.identityProviderId);
       return errorResponse('Identity provider not found', 404);
     }
-
-    console.log('IDP found:', idp.name, 'Type:', idp.type);
 
     let config;
     try {
       config = JSON.parse(idp.config);
-      console.log('Config parsed successfully');
-    } catch (e) {
-      console.error('Failed to parse IDP config:', e);
+    } catch {
+      console.error(JSON.stringify({ event: 'sso_config_invalid', idpId: idp.id }));
       return errorResponse('Invalid identity provider configuration', 500);
     }
 
-    // 提取实际的OAuth2配置（兼容前端的嵌套格式）
-    let oauth2Config = config;
-    if (config.oauth2Config) {
-      oauth2Config = config.oauth2Config;
-      console.log('Using nested oauth2Config');
-    }
+    const oauth2Config = config.oauth2Config || config;
 
-    // OAuth2 流程：用code换取access_token
     let tokenResponse;
     try {
       const tokenUrl = getTokenUrl(idp.type, oauth2Config);
-      console.log('Exchanging code for token at:', tokenUrl);
-      console.log('IDP type:', idp.type);
-      console.log('Config has tokenUrl:', !!oauth2Config.tokenUrl);
+      if (!tokenUrl) {
+        return errorResponse('Invalid identity provider token endpoint', 500);
+      }
 
       const tokenParams = new URLSearchParams({
         client_id: oauth2Config.clientId,
@@ -353,6 +385,7 @@ app.post('/signin/sso', async (c) => {
 
       const response = await fetch(tokenUrl, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           'Accept': 'application/json'
@@ -360,147 +393,82 @@ app.post('/signin/sso', async (c) => {
         body: tokenParams
       });
 
-      console.log('Token exchange response status:', response.status);
-
       if (!response.ok) {
-        const errorText = await response.text();
-        console.error('Token exchange failed with status:', response.status);
-        console.error('Error response:', errorText);
+        console.warn(JSON.stringify({ event: 'sso_token_exchange_failed', idpId: idp.id, status: response.status }));
         return errorResponse('Failed to exchange authorization code', 401);
       }
 
       tokenResponse = await response.json();
-      console.log('Token response received:', JSON.stringify(tokenResponse));
-      console.log('Token response received, has access_token:', !!tokenResponse.access_token);
-    } catch (error) {
-      console.error('Error exchanging code for token:', error);
-      console.error('Error stack:', error.stack);
+      if (!tokenResponse?.access_token || typeof tokenResponse.access_token !== 'string') {
+        console.warn(JSON.stringify({ event: 'sso_token_missing', idpId: idp.id }));
+        return errorResponse('Failed to exchange authorization code', 401);
+      }
+    } catch {
+      console.error(JSON.stringify({ event: 'sso_token_exchange_error', idpId: idp.id }));
       return errorResponse('Failed to authenticate with identity provider', 500);
     }
 
-    // 获取用户信息
     let userInfo;
+    const userInfoUrl = getUserInfoUrl(idp.type, oauth2Config);
     try {
-      const userInfoUrl = getUserInfoUrl(idp.type, oauth2Config);
-      console.log('Fetching user info from:', userInfoUrl);
-      console.log('Using access token:', tokenResponse.access_token?.substring(0, 20) + '...');
+      if (!userInfoUrl) {
+        return errorResponse('Invalid identity provider userInfo endpoint', 500);
+      }
 
       const userInfoResponse = await fetch(userInfoUrl, {
+        redirect: 'manual',
         headers: {
           'Authorization': `Bearer ${tokenResponse.access_token}`,
           'Accept': 'application/json',
-          'User-Agent': 'Memos-SSO-Client/1.0'  // GitHub API 要求 User-Agent
+          'User-Agent': 'Memos-SSO-Client/1.0'
         }
       });
 
-      console.log('User info response status:', userInfoResponse.status);
-
       if (!userInfoResponse.ok) {
-        const errorText = await userInfoResponse.text();
-        console.error('User info request failed with status:', userInfoResponse.status);
-        console.error('Error response:', errorText);
-        // 返回详细的错误信息
-        return errorResponse(`Failed to get user information: ${userInfoResponse.status} - ${errorText.substring(0, 200)}`, 401);
+        console.warn(JSON.stringify({ event: 'sso_userinfo_failed', idpId: idp.id, status: userInfoResponse.status }));
+        return errorResponse('Failed to verify identity with provider', 401);
       }
 
       userInfo = await userInfoResponse.json();
-      console.log('User info received:', JSON.stringify(userInfo).substring(0, 200));
-
-      // GitHub特殊处理：如果email为空，尝试从/user/emails获取
-      if (idp.type === 'OAUTH2' && (!userInfo.email || userInfo.email === null)) {
-        console.log('Email not found in user info, checking if GitHub...');
-        // 检查是否是GitHub（通过userInfoUrl判断）
-        if (userInfoUrl.includes('api.github.com')) {
-          console.log('Detected GitHub, fetching emails from /user/emails');
-          try {
-            const emailsResponse = await fetch('https://api.github.com/user/emails', {
-              headers: {
-                'Authorization': `Bearer ${tokenResponse.access_token}`,
-                'Accept': 'application/json',
-                'User-Agent': 'Memos-SSO-Client/1.0'  // GitHub API 要求 User-Agent
-              }
-            });
-            console.log('GitHub emails response status:', emailsResponse.status);
-            if (emailsResponse.ok) {
-              const emails = await emailsResponse.json();
-              console.log('GitHub emails response:', JSON.stringify(emails));
-              // 查找primary email
-              const primaryEmail = emails.find(e => e.primary);
-              if (primaryEmail) {
-                userInfo.email = primaryEmail.email;
-                console.log('Using primary email:', userInfo.email);
-              } else if (emails.length > 0) {
-                userInfo.email = emails[0].email;
-                console.log('Using first email:', userInfo.email);
-              }
-            } else {
-              const emailError = await emailsResponse.text();
-              console.error('Failed to fetch GitHub emails:', emailsResponse.status, emailError);
-            }
-          } catch (emailError) {
-            console.error('Failed to fetch GitHub emails:', emailError);
-            // 继续处理，可能没有email权限
-          }
-        }
-      }
-    } catch (error) {
-      console.error('Error getting user info:', error);
-      console.error('Error stack:', error.stack);
-      // 返回详细的错误信息
-      return errorResponse(`Failed to get user information from identity provider: ${error.message}`, 500);
+    } catch {
+      console.error(JSON.stringify({ event: 'sso_userinfo_error', idpId: idp.id }));
+      return errorResponse('Failed to verify identity with provider', 500);
     }
 
-    // 提取标准化的用户信息
+    const providerSubject = extractStableProviderSubject(idp.type, userInfo, oauth2Config, userInfoUrl);
+    if (!providerSubject) {
+      console.warn(JSON.stringify({ event: 'sso_missing_subject', idpId: idp.id }));
+      return errorResponse('Verified provider subject ID is required for SSO login', 403);
+    }
+
     const email = getUserEmail(idp.type, userInfo, oauth2Config);
-    const username = getUserUsername(idp.type, userInfo, oauth2Config);
-    const nickname = getUserNickname(idp.type, userInfo, oauth2Config);
-
-    if (!username) {
-      return errorResponse('Username is required for SSO login', 400);
-    }
-
-    // 检查 identifier_filter（email域名过滤）
-    if (idp.identifier_filter && email) {
-      const allowedDomains = idp.identifier_filter.split(',').map(d => d.trim());
-      const emailDomain = email.split('@')[1];
-      if (!allowedDomains.includes(emailDomain)) {
-        return errorResponse(`Email domain ${emailDomain} is not allowed for this identity provider`, 403);
+    if (idp.identifier_filter) {
+      const allowedDomains = idp.identifier_filter.split(',').map(d => d.trim()).filter(Boolean);
+      const emailDomain = typeof email === 'string' && email.includes('@') ? email.split('@')[1] : '';
+      if (!emailDomain || !allowedDomains.includes(emailDomain)) {
+        return errorResponse('Identity domain is not allowed for this identity provider', 403);
       }
     }
 
-    // 查找或创建用户（根据 username）
-    let user;
-    const userStmt = db.prepare('SELECT * FROM users WHERE username = ?');
-    user = await userStmt.bind(username).first();
-
-    if (!user) {
-      // 创建新用户
-      const hashedPassword = await hashPassword(Math.random().toString(36)); // 随机密码，SSO用户不使用
-
-      const insertStmt = db.prepare(`
-        INSERT INTO users (username, nickname, email, password_hash, is_admin, role)
-        VALUES (?, ?, ?, ?, 0, 'user')
-      `);
-
-      const result = await insertStmt.bind(
-        username,
-        nickname || username,
-        email || null,
-        hashedPassword
-      ).run();
-
-      // 重新查询创建的用户
-      user = await db.prepare('SELECT * FROM users WHERE id = ?').bind(result.meta.last_row_id).first();
-      console.log('Created new user via SSO:', username);
-    } else {
-      console.log('Found existing user via SSO:', username);
+    // Require explicit stable-ID -> existing userId binding; never match by mutable username or auto-create accounts.
+    const boundUserId = await resolveBoundSsoUserId(db, idp.id, providerSubject, config, oauth2Config);
+    if (!boundUserId) {
+      console.warn(JSON.stringify({ event: 'sso_unbound_subject', idpId: idp.id }));
+      return errorResponse('SSO identity is not bound to an authorized account', 403);
     }
 
-    // 转换角色字符串为枚举数字
+    const user = await db.prepare(`
+      SELECT id, username, nickname, email, avatar_url, is_admin, role, row_status
+      FROM users WHERE id = ?
+    `).bind(boundUserId).first();
+
+    if (!user || (user.row_status === 1 && user.role !== 'host')) {
+      return errorResponse('Bound account is unavailable', 403);
+    }
+
     const roleMap = { 'host': 1, 'admin': 2, 'user': 3 };
     const roleValue = roleMap[user.role] || 3;
 
-    // 生成 JWT Token
     const jwtSecret = getJWTSecret(c.env);
     const token = await generateJWT({
       id: user.id,
@@ -525,12 +493,9 @@ app.post('/signin/sso', async (c) => {
       },
       token: token
     });
-  } catch (error) {
-    console.error('Error during SSO signin:', error);
-    console.error('Error message:', error.message);
-    console.error('Error stack:', error.stack);
-    // 返回更详细的错误信息以便调试
-    return errorResponse(`SSO login failed: ${error.message}`, 500);
+  } catch {
+    console.error(JSON.stringify({ event: 'sso_signin_unhandled_error' }));
+    return errorResponse('SSO login failed', 500);
   }
 });
 

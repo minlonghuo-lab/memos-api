@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { requireAuth, jsonResponse, errorResponse, ensureDefaultUser } from '../utils/auth';
 import { effectiveFileType, serveResourceFile } from '../utils/resourceFiles.js';
 import { readableResource } from '../utils/resourceAccess.js';
+import { INTERNAL_OWNER_REQUEST } from '../utils/internalOwner.js';
 
 const app = new Hono();
 
@@ -29,6 +30,10 @@ async function createResourceFromUpload(c) {
   if (authError) return authError;
 
   try {
+    const contentType = c.req.header('Content-Type') || '';
+    if (!contentType.includes('multipart/form-data') && !contentType.includes('application/x-www-form-urlencoded')) {
+      return errorResponse('multipart/form-data Content-Type is required', 400);
+    }
     const db = c.env.DB;
     const bucket = c.env.BUCKET;
 
@@ -37,7 +42,7 @@ async function createResourceFromUpload(c) {
     const externalLink = formData.get('externalLink');
 
     if (!file) {
-      if (!externalLink) {
+      if (!externalLink || c.env?.[INTERNAL_OWNER_REQUEST]) {
         return errorResponse('No file provided');
       }
 

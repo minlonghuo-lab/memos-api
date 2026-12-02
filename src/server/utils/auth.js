@@ -1,9 +1,86 @@
+import { TRUSTED_INTERNAL_USER } from './internalOwner.js';
+
 // CORS headers (inlined from cors.js)
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With'
 };
+
+async function constantTimeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const encoder = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(a)),
+    crypto.subtle.digest('SHA-256', encoder.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  if (typeof crypto.subtle.timingSafeEqual === 'function') {
+    return crypto.subtle.timingSafeEqual(bytesA, bytesB) && a.length === b.length;
+  }
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < bytesA.length; i++) diff |= bytesA[i] ^ bytesB[i];
+  return diff === 0;
+}
+
+function primaryDb(db) {
+  return typeof db?.withSession === 'function' ? db.withSession('first-primary') : db;
+}
+
+export async function verifyJwtTokenAndActiveState(db, token, env) {
+  if (!token || !token.startsWith('eyJ') || !db) return null;
+  const { verifyJWT, getJWTSecret } = await import('./jwt.js');
+  const jwtSecret = getJWTSecret(env);
+  const payload = await verifyJWT(token, jwtSecret);
+  if (!payload || !payload.id) return null;
+
+  const sessionDb = primaryDb(db);
+  const now = Math.floor(Date.now() / 1000);
+
+  // Enforce api_tokens.is_active revocation without rotating JWT_SECRET.
+  // Personal API tokens carry tokenType === 'access_token' and must have an active row;
+  // legacy JWT rows in api_tokens that have been deactivated are also rejected.
+  const tokenRow = await sessionDb.prepare(`
+    SELECT id, user_id, is_active, expires_ts
+    FROM api_tokens
+    WHERE token = ?
+  `).bind(token).first();
+
+  if (payload.tokenType === 'access_token') {
+    if (!tokenRow || Number(tokenRow.is_active) !== 1 || Number(tokenRow.user_id) !== Number(payload.id)) {
+      return null;
+    }
+    if (tokenRow.expires_ts && Number(tokenRow.expires_ts) < now) {
+      return null;
+    }
+  } else if (tokenRow) {
+    if (Number(tokenRow.is_active) !== 1 || (tokenRow.expires_ts && Number(tokenRow.expires_ts) < now)) {
+      return null;
+    }
+  }
+
+  const dbUser = await sessionDb.prepare(`
+    SELECT id, username, nickname, email, avatar_url, is_admin, role, row_status
+    FROM users
+    WHERE id = ?
+  `).bind(payload.id).first();
+
+  if (!dbUser) return null;
+
+  const role = dbUser.role || (dbUser.is_admin ? 'admin' : 'user');
+  return {
+    id: dbUser.id,
+    username: dbUser.username,
+    nickname: dbUser.nickname,
+    email: dbUser.email || '',
+    avatarUrl: dbUser.avatar_url || '',
+    isAdmin: Boolean(dbUser.is_admin) || ['host', 'admin'].includes(role),
+    is_admin: Boolean(dbUser.is_admin) || ['host', 'admin'].includes(role),
+    role,
+    row_status: dbUser.row_status || 0,
+  };
+}
 
 // 使用 PBKDF2 进行密码哈希（更安全的算法）
 export async function hashPassword(password, salt = null) {
@@ -228,13 +305,8 @@ export async function ensureDefaultUser(db) {
       `);
       const userResult = await userStmt.bind('admin', '管理员', passwordHash).run();
 
-      // 记录密码到日志 - 仅在首次创建时显示
-      console.log('='.repeat(60));
-      console.log('⚠️  IMPORTANT: Default admin user created');
-      console.log('Username: admin');
-      console.log(`Password: ${randomPassword}`);
-      console.log('Please change this password immediately after first login!');
-      console.log('='.repeat(60));
+      // Do not log generated credentials to Worker logs.
+      console.log('Default admin user initialized (username: admin)');
 
       return userResult.meta.last_row_id;
     } else {
@@ -251,6 +323,11 @@ export async function ensureDefaultUser(db) {
 // Public endpoints may omit credentials. Supplied credentials must still be
 // validated exactly as they are for writes; a public subset is not a sync snapshot.
 export async function authenticateIfPresent(c) {
+  const internalUser = c?.env?.[TRUSTED_INTERNAL_USER];
+  if (internalUser) {
+    c.set('user', internalUser);
+    return null;
+  }
   const token = c.req.header('Authorization')?.replace('Bearer ', '') ||
     c.req.header('X-Token') || c.req.query('token');
   return token ? requireAuth(c) : null;
@@ -260,6 +337,11 @@ export async function authenticateIfPresent(c) {
 export async function requireAuth(c) {
   // 支持 Hono Context 对象和传统 Request 对象
   const isHonoContext = typeof c.req !== 'undefined';
+
+  if (isHonoContext && c.env?.[TRUSTED_INTERNAL_USER]) {
+    c.set('user', c.env[TRUSTED_INTERNAL_USER]);
+    return null;
+  }
 
   let authHeader, token, db, env;
 
@@ -291,64 +373,25 @@ export async function requireAuth(c) {
   // 1. 优先尝试验证 JWT Token（格式：eyJ开头的Base64字符串）
   if (token.startsWith('eyJ')) {
     try {
-      const { verifyJWT, getJWTSecret } = await import('./jwt.js');
-      const jwtSecret = getJWTSecret(env);
-      const payload = await verifyJWT(token, jwtSecret);
-
-      if (payload && db) {
-        // JWT 验证成功，从数据库获取最新的用户信息（包括头像、昵称等动态数据）
-        try {
-          const userStmt = db.prepare(`
-            SELECT id, username, nickname, email, avatar_url, is_admin, role
-            FROM users
-            WHERE id = ?
-          `);
-          const dbUser = await userStmt.bind(payload.id).first();
-
-          if (dbUser) {
-            const user = {
-              id: dbUser.id,
-              username: dbUser.username,
-              nickname: dbUser.nickname,
-              email: dbUser.email || '',
-              avatarUrl: dbUser.avatar_url || '',
-              isAdmin: Boolean(dbUser.is_admin) || ['host', 'admin'].includes(dbUser.role),
-              is_admin: Boolean(dbUser.is_admin) || ['host', 'admin'].includes(dbUser.role),
-              role: dbUser.role || (dbUser.is_admin ? 'admin' : 'user')
-            };
-
-            // 将用户信息附加到对象上
-            if (isHonoContext) {
-              c.set('user', user);
-            } else {
-              c.user = user;
-            }
-            return null; // 认证通过
-          }
-        } catch (dbError) {
-          console.error('Error fetching user from database:', dbError);
-          // 如果数据库查询失败，回退到使用JWT中的数据
-          const user = {
-            id: payload.id,
-            username: payload.username,
-            nickname: payload.nickname,
-            email: payload.email,
-            avatarUrl: '',
-            isAdmin: payload.role === 1 || payload.role === 2,
-            is_admin: payload.role === 1 || payload.role === 2,
-            role: payload.role === 1 ? 'host' : (payload.role === 2 ? 'admin' : 'user')
-          };
-
-          if (isHonoContext) {
-            c.set('user', user);
-          } else {
-            c.user = user;
-          }
-          return null;
+      const user = await verifyJwtTokenAndActiveState(db, token, env);
+      if (user) {
+        if (isHonoContext) {
+          c.set('user', user);
+        } else {
+          c.user = user;
         }
+        return null;
       }
+      return jsonResponse({
+        error: 'Unauthorized',
+        message: 'Valid token required'
+      }, 401);
     } catch (error) {
-      console.error('Error validating JWT:', error);
+      console.error('Error validating JWT');
+      return jsonResponse({
+        error: 'Service Unavailable',
+        message: 'Authentication verification unavailable'
+      }, 503);
     }
   }
 
@@ -419,7 +462,7 @@ export async function requireAuth(c) {
   // 3. 最后尝试环境变量中的 TOKEN（向后兼容）
   const expectedToken = env.TOKEN;
   if (expectedToken) {
-    if (token === expectedToken) {
+    if (await constantTimeStringEqual(token, expectedToken)) {
       return null; // 认证通过
     }
   }

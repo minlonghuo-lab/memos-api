@@ -807,13 +807,7 @@ app.post('/', async (c) => {
         const userResult = await userStmt.bind('admin', '管理员', passwordHash).run();
         creatorId = userResult.meta.last_row_id;
 
-        // 记录密码到日志
-        console.log('='.repeat(60));
-        console.log('⚠️  IMPORTANT: Default admin user created');
-        console.log('Username: admin');
-        console.log(`Password: ${randomPassword}`);
-        console.log('Please change this password immediately after first login!');
-        console.log('='.repeat(60));
+        console.log('Default admin user initialized (username: admin)');
       } else {
         creatorId = 1; // 默认使用第一个用户
       }
