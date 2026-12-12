@@ -68,3 +68,13 @@ npm run deploy
 只有部署全新实例时，才需要创建新的 D1 和 R2、更新 `wrangler.toml`、设置新的 `JWT_SECRET` 并执行 `npm run db:init`。不要对当前生产实例重复这一初始化流程。
 
 参考：[Cloudflare Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) · [构建配置](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)
+
+## longBlog 管理端列表版本
+
+首次启用前，手动核对 D1 目标库并单独应用 `migrations/003_owner_memo_revisions.sql`。新库也需要先初始化原有表。迁移只新增版本表和触发器，重复执行不会重置版本。发布前确认 `sqlite_master` 中有 11 个 `owner_rev_*` 触发器。回退 Worker 可保留版本表和触发器，旧版忽略新参数。
+
+仅服务绑定的管理请求支持以下参数，公开请求和原客户端仍返回数组。
+
+- `GET /api/v1/memo?rowStatus=NORMAL&ownerSync=revision&limit=1` 返回绑定账号的 `creatorId`、`NORMAL` 和 `ARCHIVED`。旧端的 limit 保持为 1。
+- `GET /api/v1/memo?rowStatus=NORMAL&ownerSync=snapshot` 返回 `creatorId`、`rowStatus`、`revision` 和完整的 `memos`。归档列表使用 ARCHIVED。禁止混用分页和筛选。
+- 版本是不可排序的字符串，初始为 `0`。必须与同账号、同状态的完整快照一起使用。读取快照前先取版本，期间发生写入时，下次检查会要求重新读取。仅凭版本不能授权读取或写入。

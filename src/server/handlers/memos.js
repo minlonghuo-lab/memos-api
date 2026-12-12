@@ -68,6 +68,27 @@ app.get('/', async (c) => {
     if (authError) return authError;
     const currentUser = c.get('user') || null;
 
+    // Opt-in RPC only. Old clients and the public mirror retain array responses.
+    const sync = c.env[INTERNAL_OWNER_REQUEST] && c.req.query('ownerSync');
+    let revision;
+    if (sync) {
+      if (!currentUser || creatorId !== String(currentUser.id)) return errorResponse('Owner required', 403);
+      if (!['NORMAL', 'ARCHIVED'].includes(rowStatus) ||
+          !['revision', 'snapshot'].includes(sync) ||
+          (sync === 'snapshot' && ['limit', 'offset', 'tag', 'text', 'visibility', 'dateFrom', 'dateTo']
+            .some(key => c.req.query(key) !== undefined))) return errorResponse('Invalid sync query', 400);
+      // Read BEFORE the snapshot. A concurrent commit can force an extra refresh
+      // but cannot mark older rows as having incorporated that commit.
+      const { results: versions } = await db.prepare(
+        'SELECT row_status, revision FROM owner_memo_revisions WHERE creator_id = ?'
+      ).bind(currentUser.id).all();
+      const version = state => versions.find(row => row.row_status === state)?.revision ?? '0';
+      if (sync === 'revision') return jsonResponse({
+        creatorId: currentUser.id, NORMAL: version('NORMAL'), ARCHIVED: version('ARCHIVED'),
+      });
+      revision = version(rowStatus);
+    }
+
     // 如果提供了 creatorUsername，转换为 creatorId
     if (creatorUsername && !creatorId) {
       const userStmt = db.prepare('SELECT id FROM users WHERE username = ?');
@@ -277,7 +298,7 @@ app.get('/', async (c) => {
       delete memo.creatorEmail;
     }
 
-    // 直接返回数组，不包装在 data 中
+    if (revision !== undefined) return jsonResponse({ creatorId: currentUser.id, rowStatus, revision, memos: results });
     return jsonResponse(results);
   } catch (error) {
     console.error('Error fetching memos:', error);
