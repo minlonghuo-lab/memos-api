@@ -656,3 +656,54 @@ test('Hardened SSO requires explicit stable-ID binding, rejects username spoofin
     assert.equal(allLogText.includes(secretValue), false, `Logs leaked ${secretValue}`);
   }
 });
+
+test('owner sync revisions follow committed writes, including non-head edits and attachments', async () => {
+  const migration = await readFile('migrations/003_owner_memo_revisions.sql', 'utf8');
+  const statements = migration.replace(/--[^\n]*/g, '').split(/;\s*(?=CREATE|$)/).map(s => s.trim()).filter(Boolean);
+  for (let pass = 0; pass < 2; pass++) await db.batch(statements.map(sql => db.prepare(sql)));
+  const path = '/api/v1/memo?rowStatus=NORMAL';
+  const probe = async (uid = '1') => {
+    const res = await callViaGateway(path + '&ownerSync=revision&limit=1', {headers:{'x-test-owner-uid':uid}});
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'private, no-store');
+    const data = await res.json();
+    assert.deepEqual(Object.keys(data).sort(), ['ARCHIVED','NORMAL','creatorId']);
+    assert.equal(data.creatorId, Number(uid));
+    return data;
+  };
+  const other = await probe('2');
+  let before = await probe();
+  const mutate = async (sql, changed) => {
+    await db.prepare(sql).run();
+    const after = await probe();
+    for (const state of ['NORMAL','ARCHIVED']) {
+      assert.equal(after[state] !== before[state], changed.includes(state), sql);
+    }
+    before = after;
+  };
+  await mutate("INSERT INTO memos (id, creator_id, content, pinned) VALUES (80001,1,'top',1),(80002,1,'older',0)", ['NORMAL']);
+  await mutate("UPDATE memos SET content='same timestamp' WHERE id=80002", ['NORMAL']);
+  await mutate("UPDATE memos SET pinned=0 WHERE id=80001", ['NORMAL']);
+  await mutate("INSERT INTO resources (id,creator_id,filename,filepath,type,size) VALUES (80003,1,'b','b','text/plain',1)", []);
+  await mutate('INSERT OR IGNORE INTO memo_resources VALUES (80002,80003)', ['NORMAL']);
+  await mutate("UPDATE resources SET filename='a' WHERE id=80003", ['NORMAL']);
+  await mutate('DELETE FROM memo_resources WHERE memo_id=80002', ['NORMAL']);
+  await mutate("INSERT INTO tags (id,name,creator_id) VALUES (80004,'fixture',1)", []);
+  await mutate('INSERT INTO memo_tags VALUES (80002,80004)', ['NORMAL']);
+  await mutate('DELETE FROM memo_tags WHERE memo_id=80002', ['NORMAL']);
+  await assert.rejects(db.batch([db.prepare("UPDATE memos SET content='rollback' WHERE id=80002"),db.prepare('INSERT INTO memos (id) VALUES (80002)')]));
+  assert.deepEqual(await probe(),before);
+  const full = await (await callViaGateway(path+'&ownerSync=snapshot')).json();
+  assert.equal(full.revision, before.NORMAL);
+  assert.equal(full.rowStatus,'NORMAL');
+  assert.equal(full.creatorId,1);
+  assert.deepEqual(full.memos,await (await callViaGateway(path)).json());
+  assert.equal((await callViaGateway(path+'&ownerSync=snapshot&limit=1')).status,400);
+  await mutate("UPDATE memos SET row_status='ARCHIVED' WHERE id=80002", ['NORMAL','ARCHIVED']);
+  await mutate("UPDATE memos SET row_status='NORMAL' WHERE id=80002", ['NORMAL','ARCHIVED']);
+  await mutate('DELETE FROM memos WHERE id=80002', ['NORMAL']);
+  assert.deepEqual(await probe('2'),other);
+  const pub = await mf.getWorker('memos-api');
+  const publicRows = await (await pub.fetch('https://shuoshuo.ssaw.top'+path+'&ownerSync=revision&limit=1')).json();
+  assert.ok(Array.isArray(publicRows));
+});
